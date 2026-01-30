@@ -1,4 +1,9 @@
 ﻿using Microsoft.EntityFrameworkCore;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
 
 namespace SportsInDAL.Data.Entities
 {
@@ -7,5 +12,6 @@ namespace SportsInDAL.Data.Entities
     {
         public string FirstName { get; set; } = null!;
         public string SecondName { get; set; } = null!;
+
     }
 }

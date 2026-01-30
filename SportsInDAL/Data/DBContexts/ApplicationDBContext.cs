@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
+﻿using System.Reflection;
+using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using SportsInDAL.Data.Entities;
 
@@ -8,8 +9,75 @@ namespace SportsInDAL.Data.DBContexts
     {
         public ApplicationDBContext(DbContextOptions options) : base(options)
         {
+
+        }
+        public DbSet<Club> Clubs { get; set; }
+        public DbSet<Coach> Coaches { get; set; }
+        public DbSet<Institute> Institutes { get; set; }
+        public DbSet<Player> Players { get; set; }
+        public DbSet<Scout> Scouts { get; set; }
+        public DbSet<SportTypeEntity> SportTypes { get; set; }
+        public DbSet<ClubSportType> ClubSportTypes { get; set; }
+        public DbSet<CoachCertification> CoachCertification { get; set; }
+        public DbSet<Certification> Certifications { get; set; }
+        public DbSet<Opportunity> Opportunities { get; set; }
+
+        // Post
+        public DbSet<Post> Posts { get; set; }
+        public DbSet<PostLike> PostLikes { get; set; }
+        public DbSet<PostComment> PostComments { get; set; }
+
+        public DbSet<ActivityLog> ActivityLogs { get; set; }
+
+        protected override void OnModelCreating(ModelBuilder builder)
+        {
+            base.OnModelCreating(builder);
+            builder.ApplyConfigurationsFromAssembly(Assembly.GetExecutingAssembly());
         }
 
-       
+        /*
+        public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+        {
+            var entries = ChangeTracker.Entries<BaseEntity>();
+
+            foreach (var entry in entries)
+            {
+                switch (entry.State)
+                {
+                    case EntityState.Added:
+                        entry.Entity.CreatedAt = DateTime.UtcNow;
+                        entry.Entity.IsDeleted = false;
+                        break;
+
+                    case EntityState.Modified:
+                        entry.Entity.UpdatedAt = DateTime.UtcNow;
+                        break;
+
+                    case EntityState.Deleted:
+                        entry.State = EntityState.Modified;
+                        entry.Entity.IsDeleted = true;
+                        entry.Entity.DeletedAt = DateTime.UtcNow;
+
+                        if (entry.Entity is Post post)
+                        {
+                            if (post.Comments != null)
+                            {
+                                foreach (var comment in post.Comments)
+                                    comment.IsDeleted = true;
+                            }
+
+                            if (post.Likes != null)
+                            {
+                                foreach (var like in post.Likes)
+                                    like.IsDeleted = true;
+                            }
+                        }
+                        break;
+                }
+            }
+            return base.SaveChangesAsync(cancellationToken);
+        }
+
+       */
     }
 }

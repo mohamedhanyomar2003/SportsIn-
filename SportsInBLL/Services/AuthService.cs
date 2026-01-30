@@ -1,0 +1,599 @@
+﻿using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using System.Text;
+using Google.Apis.Auth;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.UI.Services;
+using Microsoft.EntityFrameworkCore; // <--- مهم عشان الـ Include والـ ToListAsync
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
+using Microsoft.IdentityModel.Tokens;
+using SportsInBLL.DTOs;
+using SportsInBLL.Interfaces;
+using SportsInDAL.Data;
+using SportsInDAL.Data.DBContexts;
+using SportsInDAL.Data.Entities;
+
+namespace SportsInBLL.Services
+{
+    public class AuthService : IAuthService
+    {
+        private readonly UserManager<AppUser> _userManager;
+        private readonly RoleManager<IdentityRole> _roleManager; // (هنحتاجه للـ Roles)
+        private readonly ApplicationDBContext _context;
+        private readonly IConfiguration _configuration;
+        private readonly IEmailSender _emailSender;
+        private readonly IMemoryCache _memoryCache;
+
+        public AuthService(
+            UserManager<AppUser> userManager,
+            RoleManager<IdentityRole> roleManager,
+            ApplicationDBContext context,
+    IConfiguration configuration,
+    IEmailSender emailSender, IMemoryCache memoryCache)
+        {
+            _userManager = userManager;
+            _roleManager = roleManager;
+            _context = context;
+            _configuration = configuration;
+            _emailSender = emailSender;
+            _memoryCache = memoryCache;
+        }
+
+        // --- 1. فانكشن اللاعب ---
+        public async Task<AuthResponseDto> RegisterPlayerAsync(PlayerRegisterDto model)
+        {
+            var userExists = await _userManager.FindByEmailAsync(model.Email);
+            if (userExists != null)
+                return AuthResponseDto.Failure("User with this email already exists.");
+
+            var user = new AppUser
+            {
+                Name = new Name { FirstName = model.FirstName, SecondName = model.LastName },
+                Email = model.Email,
+                UserName = model.Email, // مهم للوجين
+                Location = model.Location,
+                Gender = model.Gender,
+                IsAgree=model.IsAgree 
+            };
+
+            var result = await _userManager.CreateAsync(user, model.Password);
+            if (!result.Succeeded)
+                return AuthResponseDto.FromIdentityResult(result, null);
+
+            var playerProfile = new Player
+            {
+                AppUserId = user.Id, // الربط باليوزر
+                Height = model.Height,
+                Weight = model.Weight,
+                SportType = model.SportName, // لاحظ تطابق الأسماء
+                Age = model.Age,
+                Position = model.Position,
+                Club = model.Club
+            };
+            _context.Players.Add(playerProfile);
+
+            await _userManager.AddToRoleAsync(user, SeedData.Roles.Player);
+
+            await _context.SaveChangesAsync(); // الحفظ النهائي
+            return AuthResponseDto.FromIdentityResult(result, "Player registered successfully! Please login.");
+        }
+
+        // --- 2. فانكشن المدرب ---
+        public async Task<AuthResponseDto> RegisterCoachAsync(CoachRegisterDto model)
+        {
+
+            var userExists = await _userManager.FindByEmailAsync(model.Email);
+            if (userExists != null)
+                return AuthResponseDto.Failure("User with this email already exists.");
+
+            var user = new AppUser
+            {
+                Name = new Name { FirstName = model.FirstName, SecondName = model.LastName },
+                Email = model.Email,
+                UserName = model.Email,
+                Location = model.Location,
+                Gender = model.Gender,
+                IsAgree = model.IsAgree
+            };
+            var result = await _userManager.CreateAsync(user, model.Password);
+            if (!result.Succeeded)
+                return AuthResponseDto.FromIdentityResult(result, null);
+
+            var coachProfile = new Coach
+            {
+                AppUserId = user.Id,
+                Experience_Years = model.YearsOfExperience,
+                SportType = model.SportName,
+                Club = model.Club
+            };
+
+            _context.Coaches.Add(coachProfile);
+            await _userManager.AddToRoleAsync(user, SeedData.Roles.Coach);
+
+            await _context.SaveChangesAsync();
+            return AuthResponseDto.FromIdentityResult(result, "Coach registered successfully! Please login.");
+        }
+
+        // --- 3. فانكشن السكوت ---
+        public async Task<AuthResponseDto> RegisterScoutAsync(ScoutRegisterDto model)
+        {
+
+            var userExists = await _userManager.FindByEmailAsync(model.Email);
+            if (userExists != null)
+                return AuthResponseDto.Failure("User with this email already exists.");
+
+            var user = new AppUser
+            {
+                Name = new Name { FirstName = model.FirstName, SecondName = model.LastName },
+                Email = model.Email,
+                UserName = model.Email,
+                Location = model.Location,
+                Gender = model.Gender,
+                IsAgree = model.IsAgree
+            };
+
+            var result = await _userManager.CreateAsync(user, model.Password);
+            if (!result.Succeeded)
+                return AuthResponseDto.FromIdentityResult(result, null);
+
+            var scoutProfile = new Scout
+            {
+                AppUserId = user.Id,
+                Experience_Years = model.YearsOfExperience, // تأكد إن الاسم ده في Entity مظبوط
+                SportType = model.SportName
+            };
+            _context.Scouts.Add(scoutProfile);
+            await _userManager.AddToRoleAsync(user, SeedData.Roles.Scout);
+
+            await _context.SaveChangesAsync();
+            return AuthResponseDto.FromIdentityResult(result, "Scout registered successfully! Please login.");
+        }
+
+        // --- 4. فانكشن النادي ---
+        public async Task<AuthResponseDto> RegisterClubAsync(ClubRegisterDto model)
+        {
+
+            var userExists = await _userManager.FindByEmailAsync(model.Email);
+            if (userExists != null)
+                return AuthResponseDto.Failure("User with this email already exists.");
+
+            // نتأكد إن IDs الرياضات موجودة
+            var existingSportTypeIds = await _context.SportTypes
+                                          .Where(s => model.SportTypeIds.Contains(s.Id))
+                                          .Select(s => s.Id)
+                                          .ToListAsync();
+            if (existingSportTypeIds.Count != model.SportTypeIds.Distinct().Count())
+            {
+                var missingIds = model.SportTypeIds.Distinct().Except(existingSportTypeIds);
+                return AuthResponseDto.Failure($"Invalid SportType IDs provided: {string.Join(", ", missingIds)}");
+            }
+
+            var user = new AppUser
+            {
+                Name = new Name { FirstName = model.ClubName, SecondName = "" }, // اسم النادي في FirstName
+                Email = model.Email,
+                UserName = model.Email,
+                Location = model.Location,
+                IsAgree = model.IsAgree
+            };
+            var result = await _userManager.CreateAsync(user, model.Password);
+            if (!result.Succeeded)
+                return AuthResponseDto.FromIdentityResult(result, null);
+
+            var clubProfile = new Club
+            {
+                AppUserId = user.Id,
+                Foundation_Date = DateOnly.FromDateTime(model.FoundationDate)
+                // مش هنضيف الرياضات هنا
+            };
+
+            // نضيف الرياضات في الجدول الوسيط
+            foreach (var sportTypeId in model.SportTypeIds.Distinct())
+            {
+                clubProfile.ClubSportTypes.Add(new ClubSportType
+                {
+                    SportTypeId = sportTypeId
+                    // ClubId هيتملى لوحده
+                });
+            }
+
+            _context.Clubs.Add(clubProfile);
+            await _userManager.AddToRoleAsync(user, SeedData.Roles.Club);
+
+            await _context.SaveChangesAsync();
+            return AuthResponseDto.FromIdentityResult(result, "Club registered successfully! Please login.");
+        }
+
+        // --- 5. فانكشن المؤسسة ---
+        public async Task<AuthResponseDto> RegisterInstituteAsync(InstituteRegisterDto model)
+        {
+            var userExists = await _userManager.FindByEmailAsync(model.Email);
+            if (userExists != null)
+                return AuthResponseDto.Failure("User with this email already exists.");
+
+            var user = new AppUser
+            {
+                Name = new Name { FirstName = model.InstituteName, SecondName = "" },
+                Email = model.Email,
+                UserName = model.Email,
+                Location = model.Location,
+                IsAgree = model.IsAgree
+            };
+            var result = await _userManager.CreateAsync(user, model.Password);
+            if (!result.Succeeded)
+                return AuthResponseDto.FromIdentityResult(result, null);
+
+            var instituteProfile = new Institute
+            {
+                AppUserId = user.Id,
+                Industry = model.Industry
+                // SportType مش موجودة في DTO المؤسسة
+            };
+            _context.Institutes.Add(instituteProfile);
+            await _userManager.AddToRoleAsync(user, SeedData.Roles.Institute);
+
+            await _context.SaveChangesAsync();
+            return AuthResponseDto.FromIdentityResult(result, "Institute registered successfully! Please login.");
+        }
+
+        // --- 6. فانكشن الآخرين (اليوزر العادي) ---
+        public async Task<AuthResponseDto> RegisterOtherAsync(OtherRegisterDto model)
+        {
+            var userExists = await _userManager.FindByEmailAsync(model.Email);
+            if (userExists != null)
+                return AuthResponseDto.Failure("User with this email already exists.");
+
+            var user = new AppUser
+            {
+                Name = new Name { FirstName = model.FirstName, SecondName = model.LastName },
+                Email = model.Email,
+                UserName = model.Email,
+                Location = model.Location,
+                Gender = model.Gender,
+                IsAgree = model.IsAgree
+            };
+
+            var result = await _userManager.CreateAsync(user, model.Password);
+            if (!result.Succeeded)
+                return AuthResponseDto.FromIdentityResult(result, null);
+
+            // مفيش بروفايل هنا
+
+            await _userManager.AddToRoleAsync(user, SeedData.Roles.Other);
+
+            // مش محتاجين SaveChanges هنا لأن CreateAsync و AddToRoleAsync بيعملوا Save
+
+            return AuthResponseDto.FromIdentityResult(result, "User registered successfully! Please login.");
+        }
+
+        // --- 7. فانكشن اللوجين (نسخة معدلة) ---
+        public async Task<AuthResponseDto> LoginAsync(LoginDto loginDto)
+        {
+            var user = await _userManager.FindByEmailAsync(loginDto.Email);
+            if (user == null)
+            {
+                // بدل ما نرمي Exception، بنرجع "ظرف فشل"
+                return AuthResponseDto.Failure("Invalid email or password");
+            }
+
+            var isValidPassword = await _userManager.CheckPasswordAsync(user, loginDto.Password);
+            if (!isValidPassword)
+            {
+                // نفس الكلام هنا
+                return AuthResponseDto.Failure("Invalid email or password");
+            }
+
+            // هنجيب نوع اليوزر (الرول)
+            var userType = await GetUserTypeAsync(user);
+
+            // هنجيب مدة صلاحية التوكن من الـ Configuration
+            var expiryInMinutes = GetExpiryInMinutes();
+
+            // هنصنع التوكن (الفانكشن بقت Sync)
+            var tokenString = GenerateJwtToken(user.Id, user.Email!, userType, expiryInMinutes);
+
+            // هنرجع "ظرف نجاح" مليان بالبيانات
+            return new AuthResponseDto
+            {
+                IsSuccess = true,
+                Message = "Login successful!",
+                Token = tokenString,
+                UserId = user.Id,
+                UserType = userType,
+                Email = user.Email!,
+                Name = user.Name,
+                ExpiresAt = DateTime.UtcNow.AddMinutes(expiryInMinutes)
+            };
+        }
+
+        // --- 8. فانكشن إنشاء التوكن (نسخة معدلة Sync) ---
+        // (مبقاش ليها لازمة تكون async)
+        public string GenerateJwtToken(string userId, string email, string userType, int expiryInMinutes)
+        {
+            var jwtSettings = _configuration.GetSection("JwtSettings");
+            var secretKey = jwtSettings["SecretKey"];
+            var issuer = jwtSettings["Issuer"];
+            var audience = jwtSettings["Audience"];
+
+            var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secretKey!));
+            var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+            var claims = new[]
+            {
+                new Claim(ClaimTypes.NameIdentifier, userId),
+                new Claim(ClaimTypes.Email, email),
+                new Claim(ClaimTypes.Role, userType),
+                new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
+                new Claim(JwtRegisteredClaimNames.Iat, new DateTimeOffset(DateTime.UtcNow).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64)
+            };
+
+            var token = new JwtSecurityToken(
+                issuer: issuer,
+                audience: audience,
+                claims: claims,
+                expires: DateTime.UtcNow.AddMinutes(expiryInMinutes),
+                signingCredentials: credentials
+            );
+
+            // مبقاش في await هنا
+            return new JwtSecurityTokenHandler().WriteToken(token);
+        }
+
+        // --- 9. فانكشن جلب نوع اليوزر (دي اللي كانت ناقصة) ---
+        private async Task<string> GetUserTypeAsync(AppUser user)
+        {
+            var roles = await _userManager.GetRolesAsync(user);
+
+            // بنفترض إن كل يوزر له رول واحدة بس زي ما إنت عامل في الـ Register
+            // لو ملقاش رول لأي سبب، هيرجع "Other" كقيمة افتراضية
+            return roles.FirstOrDefault() ?? SeedData.Roles.Other;
+        }
+
+        // --- 10. فانكشن مساعدة لقراءة مدة التوكن (زي ما هي) ---
+        private int GetExpiryInMinutes()
+        {
+            var expiryString = _configuration.GetSection("JwtSettings")["ExpiryInMinutes"];
+            if (int.TryParse(expiryString, out int expiryInMinutes))
+            {
+                return expiryInMinutes;
+            }
+            return 10080;
+        }
+
+        // ...........
+
+        // --- 11. فانكشن طلب إعادة التعيين (نسخة الموبايل) ---
+        public async Task<AuthResponseDto> ForgotPasswordAsync(string email)
+        {
+            var user = await _userManager.FindByEmailAsync(email);
+            if (user == null)
+            {
+                // هنرجع فشل صريح زي ما اتفقنا
+                return AuthResponseDto.Failure("Email not found.");
+            }
+
+            // 1. إنشاء كود قصير (6 أرقام)
+            var code = new Random().Next(100000, 999999).ToString("D6"); // "D6" عشان يضمن 6 أرقام
+
+            // 2. تخزين الكود وتاريخ انتهاء صلاحيته (10 دقايق مثلاً)
+            user.PasswordResetCode = code;
+            user.ResetCodeExpiry = DateTime.UtcNow.AddMinutes(10);
+            await _userManager.UpdateAsync(user); // حفظ التعديلات في الداتا بيز
+
+            // 3. تجهيز رسالة الإيميل
+            var subject = "Your SportsIn Password Reset Code";
+            var message = $"<h1>Password Reset Request</h1>" +
+                          $"<p>Your password reset code is:</p>" +
+                          $"<h2 style='color:blue;'>{code}</h2>" + // <-- ★★★ بعتنا الكود
+                          $"<p>This code will expire in 10 minutes.</p>" +
+                          $"<p>If you did not request this, please ignore this email.</p>";
+
+            // 4. إرسال الإيميل
+            await _emailSender.SendEmailAsync(email, subject, message);
+
+            return AuthResponseDto.Success("A 6-digit code has been sent to your email.");
+        }
+
+        // --- 12. فانكشن تنفيذ إعادة التعيين (نسخة الموبايل) ---
+        public async Task<AuthResponseDto> ResetPasswordAsync(ResetPasswordDto model)
+        {
+            var user = await _userManager.FindByEmailAsync(model.Email);
+            if (user == null)
+            {
+                return AuthResponseDto.Failure("Invalid request or email not found.");
+            }
+
+            // 1. التأكد من الكود القصير ومن صلاحيته
+            if (user.PasswordResetCode != model.Code || user.ResetCodeExpiry <= DateTime.UtcNow)
+            {
+                return AuthResponseDto.Failure("Invalid or expired reset code.");
+            }
+
+            // 2. الكود صح؟ تمام، نعمل "توكن" Identity داخلي عشان نستخدمه مرة واحدة
+            // (ده توكن حقيقي Identity بيستخدمه)
+            var identityToken = await _userManager.GeneratePasswordResetTokenAsync(user);
+
+            // 3. استخدام التوكن الداخلي ده لتغيير الباسورد
+            var result = await _userManager.ResetPasswordAsync(user, identityToken, model.NewPassword);
+
+            if (result.Succeeded)
+            {
+                // 4. ننضف الكود القديم عشان محدش يستخدمه تاني
+                user.PasswordResetCode = null;
+                user.ResetCodeExpiry = null;
+                await _userManager.UpdateAsync(user);
+
+                return AuthResponseDto.Success("Password has been reset successfully. Please login.");
+            }
+
+            // لو فشل (مثلاً الباسورد الجديد ضعيف)
+            return AuthResponseDto.FromIdentityResult(result, null);
+        }
+
+        // --- 13. فانكشن اللوجين بجوجل (نسخة الموبايل) ---
+        public async Task<AuthResponseDto> GoogleLoginAsync(string idToken)
+        {
+            // ★★★ 1. هنجيب الـ ID-ين الاتنين ★★★
+            var webClientId = _configuration["GoogleSettings:WebClientId"];
+            var androidClientId = _configuration["GoogleSettings:AndroidClientId"];
+
+            if (string.IsNullOrEmpty(webClientId) || string.IsNullOrEmpty(androidClientId))
+            {
+                return AuthResponseDto.Failure("Google ClientIds are not configured on the server.");
+            }
+
+            // ★★★ 2. هنحط الاتنين في لستة الـ Audience ★★★
+            var settings = new GoogleJsonWebSignature.ValidationSettings()
+            {
+                Audience = new[] { webClientId, androidClientId }, // <-- ★★★ التعديل هنا
+                IssuedAtClockTolerance = TimeSpan.FromHours(3)
+            };
+
+
+            //test
+            GoogleJsonWebSignature.Payload payload;
+            try
+            {
+                // 2. التأكد من التوكن (الخطوة دي بتتصل بجوجل)
+                payload = await GoogleJsonWebSignature.ValidateAsync(idToken, settings);
+            }
+            catch (InvalidJwtException ex)
+            {
+                return AuthResponseDto.Failure("Invalid Google token.", ex.Message);
+            }
+
+            // 3. التوكن سليم، نشوف اليوزر ده عندنا ولا لأ
+            var user = await _userManager.FindByEmailAsync(payload.Email);
+
+            if (user == null)
+            {
+                // --- سيناريو 1: يوزر جديد ---
+                user = new AppUser
+                {
+                    Email = payload.Email,
+                    UserName = payload.Email,
+                    Name = new Name { FirstName = payload.GivenName ?? "", SecondName = payload.FamilyName ?? "" },
+                    EmailConfirmed = true, // جاي من جوجل فاكيد confirmed
+                    IsAgree = true // بنفترض إنه موافق
+                };
+
+                var result = await _userManager.CreateAsync(user);
+                if (!result.Succeeded)
+                {
+                    return AuthResponseDto.FromIdentityResult(result, null);
+                }
+
+                // ★★★ بنضيفه كـ يوزر "Other"
+                await _userManager.AddToRoleAsync(user, SeedData.Roles.Other);
+            }
+
+            // --- سيناريو 2: يوزر موجود أو يوزر جديد (الاتنين واحد) ---
+
+            // 4. نرجعله التوكن بتاعنا إحنا (JWT)
+            var userType = await GetUserTypeAsync(user);
+            var expiryInMinutes = GetExpiryInMinutes();
+            var appToken = GenerateJwtToken(user.Id, user.Email!, userType, expiryInMinutes);
+
+            return new AuthResponseDto
+            {
+                IsSuccess = true,
+                Message = (userType == SeedData.Roles.Other)
+                    ? "Google login successful. Profile completion required." // رسالة للفرونت إند
+                    : "Google login successful.",
+                Token = appToken,
+                UserId = user.Id,
+                UserType = userType,
+                Email = user.Email!,
+                Name = user.Name,
+                ExpiresAt = DateTime.UtcNow.AddMinutes(expiryInMinutes)
+            };
+        }
+
+        // --- 14. فانكشن التحقق من كود "نسيت الباسورد" (للفلاتر) ---
+        public async Task<AuthResponseDto> VerifyPasswordResetCodeAsync(VerifyCodeDto model)
+        {
+            var user = await _userManager.FindByEmailAsync(model.Email);
+            if (user == null)
+            {
+                return AuthResponseDto.Failure("Invalid request or Email not found."); // رسالة غامضة للأمان
+            }
+
+            // 1. التأكد من الكود القصير ومن صلاحيته
+            if (user.PasswordResetCode != model.Code || user.ResetCodeExpiry <= DateTime.UtcNow)
+            {
+                return AuthResponseDto.Failure("Invalid or expired reset code.");
+            }
+
+            // 2. الكود سليم وصالح للاستخدام
+            return AuthResponseDto.Success("Code is valid.");
+        }
+
+
+
+        // 1. Send Verification Code to Gmail
+        public async Task<AuthResponseDto> SendVerificationCodeToGmailAsync(string email)
+        {
+            // Check if the user already exists in Identity system
+            var userExists = await _userManager.FindByEmailAsync(email);
+            if (userExists != null)
+            {
+                return AuthResponseDto.Failure("Email already exists in our system.");
+            }
+
+            // Generate a secure 6-digit code
+            var code = new Random().Next(100000, 999999).ToString("D6");
+
+            // Store code in MemoryCache for 10 minutes
+            // The key is the email, the value is the code
+            _memoryCache.Set(email, code, TimeSpan.FromMinutes(10));
+
+            // Prepare and send the email
+            var subject = "SportsIn - Verify Your Gmail";
+            var body = $"<h1>Email Verification</h1><p>Your code is: <b>{code}</b></p>";
+            await _emailSender.SendEmailAsync(email, subject, body);
+
+            // Log this activity for security tracking
+            //await _unitOfWork.ActivityLogs.AddAsync(new ActivityLog
+            //{
+            //    AppUserId = null, // Set to null since user isn't created yet
+            //    ActionType = ActivityAction.Search, // Or add 'VerifyEmail' to your Enum
+            //    EntityType = ActivityEntity.User,
+            //    AdditionalInfo = $"Verification code sent to: {email}"
+            //});
+            //await _unitOfWork.CompleteAsync();
+
+            return AuthResponseDto.Success("A verification code has been sent to your Gmail.");
+        }
+
+        // 2. Confirm the code sent to the user
+        public async Task<AuthResponseDto> ConfirmGmailCodeAsync(string email, string code)
+        {
+            // Retrieve the code from memory using the email as key
+            if (_memoryCache.TryGetValue(email, out string? cachedCode))
+            {
+                if (cachedCode == code)
+                {
+                    // Optional: Log successful verification
+                    //await _unitOfWork.ActivityLogs.AddAsync(new ActivityLog
+                    //{
+                    //    ActionType = ActivityAction.View,
+                    //    AdditionalInfo = $"Successful Gmail verification for: {email}"
+                    //});
+                    //await _unitOfWork.CompleteAsync();
+
+                    // Remove the code so it can't be used again
+                    _memoryCache.Remove(email);
+
+                    // Note: You can store a 'Verified' flag in cache to allow registration
+                    _memoryCache.Set($"{email}_is_verified", true, TimeSpan.FromMinutes(15));
+
+                    return AuthResponseDto.Success("Email verified successfully.");
+                }
+            }
+
+            return AuthResponseDto.Failure("Invalid or expired verification code.");
+        }
+
+    }
+}
